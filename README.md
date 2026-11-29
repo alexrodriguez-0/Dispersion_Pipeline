@@ -1,8 +1,8 @@
 # Galaxy Cluster Velocity Dispersion Pipeline
 
-Tools for measuring galaxy-cluster line-of-sight velocity dispersions from spectroscopic redshift catalogs using an iteratively converged \(r_{200}\) aperture.
+Tools for measuring the line-of-sight velocity dispersions of galaxy clusters from spectroscopic redshift catalogs, inside an aperture set by each cluster's own velocities.
 
-The pipeline begins with a projected aperture, selects cluster galaxies and removes interlopers, measures a robust biweight velocity dispersion, converts that dispersion to \(r_{200}\), and repeats until the aperture converges. Uncertainties are estimated by bootstrap resampling while perturbing the galaxy velocities by their measurement errors.
+The aperture is the radius at which the cluster's own dispersion predicts $r_{200}$. The pipeline starts from an aperture, removes interlopers, measures the biweight dispersion of the members, converts it to $r_{200}$ with the dark-matter relation of Evrard et al. (2008), and repeats until the aperture stops changing. Uncertainties come from bootstrap resampling of the members, with each resampling perturbing the velocities by their measurement errors. This is the dispersion measurement of **Rodriguez et al. 2026a (in prep.)**. Given the same inputs, it returns the paper's dispersions (see [Validation](#validation)).
 
 > **Please cite:** Rodriguez et al. 2026a, in prep., if this pipeline is used in scientific work.
 
@@ -11,16 +11,16 @@ The pipeline begins with a projected aperture, selects cluster galaxies and remo
 ## Repository layout
 
 ```text
-Dispersion_pipeline/
+Dispersion_Pipeline/
 ├── Dispersion_funcs.py
 ├── run_dispersion_example.ipynb
 └── README.md
 ```
 
-- `Dispersion_funcs.py` contains the public measurement functions.
-- `run_dispersion_example.ipynb` demonstrates the pipeline for the galaxy cluster A7 using HeCS and HeCS-SZ spectroscopic-redshift data.
+- `Dispersion_funcs.py` contains the measurement functions.
+- `run_dispersion_example.ipynb` measures the dispersion of A7 with the HeCS and HeCS-SZ redshifts.
 
-The main user-facing function is:
+The main function is:
 
 ```python
 from Dispersion_funcs import calculate_converged_sigma_data
@@ -30,91 +30,67 @@ from Dispersion_funcs import calculate_converged_sigma_data
 
 ## Required dependency: Escape Velocity Library
 
-This repository depends on the [Escape Velocity Library — 2026 Edition](https://github.com/alexrodriguez-0/Escape_Velocity_Library-2026-Edition).
-
-Only two functions from that repository are required:
+This repository uses two functions from the [Escape Velocity Library — 2026 Edition](https://github.com/alexrodriguez-0/Escape_Velocity_Library-2026-Edition):
 
 ```python
 from escape_analysis_functions import get_velocity_dispersion_data
 from escape_theory_functions import rho_crit_z
 ```
 
-They are used as follows:
+- `get_velocity_dispersion_data` builds the projected phase space around the cluster, applies the radial and velocity selections, and removes interlopers with the shifting gapper, for a given aperture.
+- `rho_crit_z` converts an optional initial $M_{200}$ into an initial aperture. It is not needed otherwise.
 
-- `get_velocity_dispersion_data` constructs the projected cluster phase space, applies the radial and velocity selections, and removes interlopers for a supplied aperture.
-- `rho_crit_z` converts an optional initial \(M_{200}\) estimate into an initial \(r_{200}\). It is not needed when the default or a user-supplied initial aperture is used.
-
-Clone both repositories:
+Clone both repositories side by side:
 
 ```bash
 git clone https://github.com/alexrodriguez-0/Escape_Velocity_Library-2026-Edition.git
-git clone https://github.com/alexrodriguez-0/Dispersion_pipeline.git
+git clone https://github.com/alexrodriguez-0/Dispersion_Pipeline.git
 ```
 
-Then add the escape-library function directory to your Python path. For example, in a notebook:
+The example notebook finds the escape library at `../Escape_Velocity_Library-2026-Edition/Function_Libraries`. Elsewhere, add that directory to `sys.path`:
 
 ```python
-from pathlib import Path
 import sys
-
-escape_function_path = Path(
-    "/path/to/Escape_Velocity_Library-2026-Edition/Function_Libraries"
-)
-
-if str(escape_function_path) not in sys.path:
-    sys.path.insert(0, str(escape_function_path))
+sys.path.insert(0, "/path/to/Escape_Velocity_Library-2026-Edition/Function_Libraries")
 ```
-
-Run the notebook from the dispersion-repository directory, or similarly add that directory to `sys.path`.
 
 ---
 
 ## Installation
 
-A typical environment can be created with:
-
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install numpy scipy pandas astropy matplotlib emcee jupyter
+pip install numpy scipy astropy matplotlib emcee jupyter
 ```
-
-The dispersion module directly uses NumPy and Astropy. Additional packages are required when importing the helper modules from the Escape Velocity Library.
 
 ---
 
-## Method overview
+## Method
 
-For a cluster at redshift \(z\), the pipeline performs the following steps:
+For a cluster at redshift $z$:
 
-1. Begin with an initial projected aperture \(R\).
-2. Select galaxies within that aperture and an absolute line-of-sight velocity cut.
-3. Remove interlopers using the shifting-gapper procedure implemented by `get_velocity_dispersion_data`.
-4. Measure the line-of-sight dispersion using the biweight estimator.
-5. Convert the measured dispersion to \(r_{200}\) using the Carlberg-style relation
+1. Start from an aperture $R$ (2 Mpc by default).
+2. Select the galaxies inside $R$ and below an absolute line-of-sight velocity cut, and remove interlopers with the shifting gapper (`get_velocity_dispersion_data`).
+3. Measure the biweight dispersion $\sigma_v$ of the members.
+4. Convert it to $r_{200}$ with the dark-matter relation of Evrard et al. (2008),
 
-\[
-r_{200}=\frac{\sqrt{3}\,\sigma_v}{10H(z)}.
-\]
+$$
+h(z)\,M_{200} = 10^{15}\,M_\odot \left(\frac{\sigma_v}{1082.9\ {\rm km\,s^{-1}}}\right)^{1/0.3361},
+\qquad
+r_{200} = \left[\frac{3 M_{200}}{4\pi\, 200\, \rho_c(z)}\right]^{1/3}.
+$$
 
-6. Update the aperture according to
+5. Set $R_{\rm new} = f_{\rm ap}\, r_{200}(\sigma_v)$, with `aperture_factor` $f_{\rm ap} = 1$ by default, and repeat from step 2 until $|R_{\rm new} - R|/R <$ `tol` (1%).
+6. Bootstrap the final members, perturbing each velocity by its error, and optionally add the change of $\sigma_v$ under small changes of the aperture in quadrature.
 
-\[
-R_{\rm new}=f_{\rm ap}\,r_{200}(\sigma_v),
-\]
+**What the relation does.** The starting radius does not set the result. For starting radii of 0.5–3 Mpc, 30 of the 43 clusters of the paper return the same aperture to within 1%, and the mean dispersion changes by 0.5%. The relation defines the target, $r_{200}$. Its constants are the published dark-matter values, not a fit to the data. Because the dispersion profile is nearly flat near $r_{200}$, changing the relation's normalization by 5% moves the apertures by 5% but the mean dispersion by less than 1%. The isothermal relation $r_{200} = \sqrt{3}\,\sigma_v / [10 H(z)]$ (Carlberg et al. 1996), the default of earlier versions of this repository, gives apertures about 13% larger and dispersions about 1.5% lower. It is still available as `make_sigma_to_r200_carlberg`.
 
-where `aperture_factor` is \(f_{\rm ap}\). The default `aperture_factor=1` measures the dispersion within \(r_{200}\).
+**Two self-consistent apertures.** In a few clusters the iteration has two fixed points, and the start selects between them. In the paper, A2033 converges to 1.91 Mpc ($\sigma_v = 923$ km s$^{-1}$) from 2 Mpc but to 1.49–1.54 Mpc (718–744 km s$^{-1}$) from other starts, and A2631 converges to 2.19 Mpc or 1.89 Mpc. The paper uses the common 2 Mpc start for every cluster.
 
-7. Repeat until
+**Limit cycles.** Members enter or leave the sample as the aperture changes, so $\sigma_v(<R)$ is a step function of $R$. The iteration can then step over its fixed point and alternate between a few apertures. Because the iteration is deterministic, a cycle repeats an earlier aperture exactly. The pipeline stops there, bootstraps every aperture of the cycle with the same total number of resamplings, and pools the draws. The dispersion is the mean of the cycle's biweight values, and the spread between them enters the interval. In the paper, 37 of 43 clusters converge and 6 end in a cycle.
 
-\[
-\frac{|R_{\rm new}-R|}{R}<{\tt tol}.
-\]
-
-8. Bootstrap the final cleaned membership, perturbing the selected velocities by their supplied measurement errors.
-9. Optionally estimate an additional aperture-sensitivity uncertainty by remeasuring the dispersion at slightly smaller and larger apertures.
-
-The aperture convergence used here is independent of the escape-mass aperture procedure. No escape-velocity mass is required to measure the dispersion.
+No escape-velocity or other mass is needed to measure the dispersion.
 
 ---
 
@@ -122,324 +98,145 @@ The aperture convergence used here is independent of the escape-mass aperture pr
 
 ### Cluster position
 
-The cluster center is supplied as:
-
 ```python
-cluster_positional_data = (
-    cluster_ra_deg,
-    cluster_dec_deg,
-    cluster_redshift,
-)
+cluster_positional_data = (cluster_ra_deg, cluster_dec_deg, cluster_redshift)
 ```
-
-Right ascension and declination are in decimal degrees. Redshift is dimensionless.
 
 ### Galaxy catalog
 
-For the standard observational mode, the galaxy catalog should have shape
-
-```text
-(N_galaxies, 3)
-```
-
-with columns:
-
-```text
-RA_deg   DEC_deg   redshift
-```
-
-For example:
+An array of shape `(N_galaxies, 3)` with columns RA [deg], Dec [deg], redshift:
 
 ```python
 import numpy as np
-
-galaxy_positional_data = np.genfromtxt(
-    "/path/to/galaxy_spectroscopic_catalog.txt"
-)
+galaxy_positional_data = np.genfromtxt("/path/to/galaxy_spectroscopic_catalog.txt")
 ```
 
-The input catalog should cover a sufficiently large region around the cluster that the converged aperture is not limited by the catalog boundary.
+The catalog should cover enough of the sky around the cluster that the aperture is not limited by its edge.
 
 ---
 
-## Quick start: A7 example
-
-The included notebook `run_dispersion_example.ipynb` demonstrates the measurement for A7.
-
-A minimal version is:
+## Quick start: A7
 
 ```python
 import numpy as np
 from astropy.cosmology import FlatLambdaCDM
+from Dispersion_funcs import calculate_converged_sigma_data, make_sigma_to_r200_evrard
 
-from Dispersion_funcs import (
-    calculate_converged_sigma_data,
-    make_sigma_to_r200_carlberg,
-)
+cosmo = FlatLambdaCDM(H0=70.0, Om0=0.3, name="FlatLambdaCDM")
+cosmo_params = [cosmo.Om0, cosmo.h]          # convention of the Escape Velocity Library
 
-omega_m = 0.3
-h = 0.7
-
-cosmo_name = "FlatLambdaCDM"
-cosmo = FlatLambdaCDM(
-    H0=100.0 * h,
-    Om0=omega_m,
-    name=cosmo_name,
-)
-
-# Parameter convention expected by the Escape Velocity Library helpers.
-cosmo_params = [cosmo.Om0, cosmo.h]
-
-galaxy_positional_data = np.genfromtxt(
-    "/path/to/Rines_galaxy_data.txt"
-)
-
-cluster_positional_data = (
-    2.9385416666666666,
-    32.415694444444444,
-    0.106,
-)
-
-sigma_to_r200 = make_sigma_to_r200_carlberg(cosmo)
+galaxy_positional_data = np.genfromtxt("/path/to/Rines_galaxy_data.txt")
+cluster_positional_data = (2.9385416666666666, 32.415694444444444, 0.106)
 
 result = calculate_converged_sigma_data(
     cluster_positional_data=cluster_positional_data,
     galaxy_positional_data=galaxy_positional_data,
     cosmo_params=cosmo_params,
-    cosmo_name=cosmo_name,
-    sigma_to_r200=sigma_to_r200,
+    cosmo_name="FlatLambdaCDM",
+    sigma_to_r200=make_sigma_to_r200_evrard(cosmo),
     coremin_cut=0.44,
     velocity_cut=4500.0,
     velocity_errors=30.0,
     n_resamples=20000,
-    verbose=True,
+    include_aperture_error=True,
 )
-
-if result["status"] == "ok":
-    print(
-        "Velocity dispersion: "
-        f"{result['sigma_hat']:.1f} "
-        f"+{result['err_high']:.1f} "
-        f"-{result['err_low']:.1f} km/s"
-    )
-    print(f"Converged r200: {result['r200']:.3f} Mpc")
-    print(f"Final number of members: {result['N_members']}")
-else:
-    print(f"Measurement failed: {result['reason']}")
+print(f"sigma_v = {result['sigma_hat']:.1f} +{result['err_high']:.1f} -{result['err_low']:.1f} km/s")
+print(f"aperture = {result['R_aperture']:.3f} Mpc, converged: {result['converged']}")
 ```
 
-With `verbose=True`, the pipeline reports the starting aperture, final aperture, sigma-derived \(r_{200}\), number of iterations, and convergence status.
+These are the settings of the paper. If `sigma_to_r200` is omitted and `cosmo` is given, the Evrard relation is used.
 
 ---
 
 ## Initial aperture
 
-The initial aperture controls only the starting point of the fixed-point iteration. It is not imposed on the final result.
+The initial aperture is only the starting point of the iteration. There are three options:
 
-There are three initialization options.
+- **Default:** with `initial_aperture_mpc=None` and `initial_mass_msun=None`, the iteration starts at 2 Mpc (the paper's choice).
+- **Aperture:** `initial_aperture_mpc=1.5`, in physical Mpc.
+- **Mass:** `initial_mass_msun=1.0e15`, a linear mass in $M_\odot$, converted to $r_{200}$ for the start only.
 
-### Default initialization
-
-When neither an aperture nor a mass is provided:
-
-```python
-initial_aperture_mpc = None
-initial_mass_msun = None
-```
-
-the calculation starts at 2 Mpc.
-
-### User-supplied aperture
-
-```python
-initial_aperture_mpc = 1.5
-```
-
-The value is in physical Mpc.
-
-### Initial mass
-
-```python
-initial_mass_msun = 1.0e15
-```
-
-This must be a positive linear mass in solar masses, not \(\log_{10}M\). It is used only to convert the initial mass to an initial \(r_{200}\). It does not otherwise enter the dispersion measurement.
-
-Do not supply both `initial_aperture_mpc` and `initial_mass_msun`.
-
-A useful stability test is to repeat the calculation from several starting apertures and verify that they converge to similar final values.
+Do not supply both. Repeating the calculation from several starts is a useful check, and it shows clusters with two self-consistent apertures.
 
 ---
 
 ## Important parameters
 
-### `coremin_cut`
+| Parameter | Default | Meaning |
+|---|---|---|
+| `coremin_cut` | 0.44 | radius (in units of the aperture) inside which the shifting gapper does not reject galaxies |
+| `velocity_cut` | 4500 | maximum $\lvert v_{\rm los}\rvert$ [km s$^{-1}$] of the phase space |
+| `aperture_factor` | 1.0 | final aperture in units of the sigma-derived $r_{200}$ |
+| `tol` | 0.01 | fractional aperture change that ends the iteration |
+| `velocity_errors` | 30.0 | one-sigma velocity error [km s$^{-1}$], scalar or per galaxy; `None` or 0 for none |
+| `n_resamples` | 20000 | bootstrap realizations |
+| `include_aperture_error` | True | add the change of $\sigma_v$ under small aperture changes to the errors |
 
-```python
-coremin_cut = 0.44
-```
-
-Inner protection radius used by the shifting-gapper interloper rejection, expressed as a fraction of the current aperture.
-
-### `velocity_cut`
-
-```python
-velocity_cut = 4500.0
-```
-
-Maximum absolute line-of-sight velocity in km/s considered during the phase-space selection. Some clusters may require a smaller cut when high-velocity foreground or background structures contaminate the sample.
-
-### `aperture_factor`
-
-```python
-aperture_factor = 1.0
-```
-
-Sets the final measurement aperture relative to the sigma-derived \(r_{200}\). The default measures within \(r_{200}\).
-
-### `tol`
-
-```python
-tol = 0.01
-```
-
-Fractional aperture-change tolerance. The default requires the aperture to stabilize to within 1%.
-
-### `velocity_errors`
-
-```python
-velocity_errors = 30.0
-```
-
-One-sigma line-of-sight velocity uncertainty in km/s. A scalar assigns the same error to every final member. Use `None` or `0.0` to omit velocity perturbations.
-
-### `n_resamples`
-
-```python
-n_resamples = 20000
-```
-
-Number of bootstrap realizations. Smaller values can be used for testing, while final measurements should use enough realizations for stable uncertainty estimates.
-
-### `include_aperture_error`
-
-```python
-include_aperture_error = True
-```
-
-When enabled, the pipeline estimates how the measured dispersion changes under small perturbations of the final aperture and adds this term in quadrature to the bootstrap errors.
+In the paper every cluster uses `coremin_cut = 0.44` and `velocity_cut = 4500`, except four catalog entries with `coremin_cut = 0` and two with a smaller cut (3000 or 2500 km s$^{-1}$), the same settings as their escape masses.
 
 ---
 
 ## Main outputs
 
-`calculate_converged_sigma_data` returns a dictionary. Important entries include:
+`calculate_converged_sigma_data` returns a dictionary. The main entries are:
 
-```python
-result["status"]
-result["reason"]
-
-result["sigma_hat"]
-result["err_low"]
-result["err_high"]
-result["ci16"]
-result["ci84"]
-
-result["r200"]
-result["r200_ci16"]
-result["r200_ci84"]
-
-result["R_start"]
-result["R_aperture"]
-result["n_iterations"]
-result["converged"]
-
-result["N_members"]
-result["N"]
-
-result["bootstrap_distribution"]
-result["aperture_history_mpc"]
-result["sigma_history_kms"]
-```
-
-Here:
-
-- `sigma_hat` is the biweight velocity dispersion of the final cleaned membership.
-- `err_low` and `err_high` include the optional aperture-sensitivity term.
-- `r200` is the physical radius inferred from the final dispersion.
-- `N_members` is the total final cleaned membership.
-- `N` counts final galaxies between \(0.2R_{\rm aperture}\) and \(R_{\rm aperture}\).
-- `aperture_history_mpc` and `sigma_history_kms` record the convergence process.
-
-The raw bootstrap-only quantities are also returned as:
-
-```python
-result["bootstrap_ci16"]
-result["bootstrap_ci84"]
-result["bootstrap_err_low"]
-result["bootstrap_err_high"]
-```
+| Key | Meaning |
+|---|---|
+| `status`, `reason` | `'ok'`, or why the measurement failed |
+| `sigma_hat` | biweight dispersion of the final members (for a cycle, the mean over its apertures) |
+| `err_low`, `err_high`, `ci16`, `ci84` | 68% interval, including the optional aperture term |
+| `bootstrap_err_low`, `bootstrap_err_high`, `bootstrap_ci16`, `bootstrap_ci84` | the bootstrap-only interval |
+| `r200`, `r200_ci16`, `r200_ci84` | $r_{200}$ [Mpc] from the dispersion |
+| `R_start`, `R_aperture` | starting and final aperture [Mpc] (for a cycle, the geometric mean of its apertures) |
+| `converged`, `n_iterations` | whether the iteration reached `tol`, and how many steps it took |
+| `cycle_apertures_mpc`, `cycle_sigmas_kms` | the apertures and dispersions of a limit cycle (`None` otherwise) |
+| `N_members`, `N` | all final members, and those between $0.2 R_{\rm aperture}$ and $R_{\rm aperture}$ |
+| `bootstrap_distribution` | the bootstrap draws |
+| `aperture_history_mpc`, `sigma_history_kms` | the iteration |
 
 ---
 
 ## Convergence diagnostics
 
-A successful numerical measurement does not necessarily guarantee that the selected phase-space membership is physically appropriate. Recommended checks include:
-
-1. Confirm that `result["status"] == "ok"`.
-2. Inspect `result["converged"]`.
-3. Compare `R_start`, `R_aperture`, and `r200`.
-4. Verify that the final sample contains a reasonable number of galaxies.
-5. Repeat the measurement from different initial apertures.
-6. Inspect the radius-velocity phase space when contamination or substructure is suspected.
-
-The convergence history can be plotted simply with:
-
-```python
-import matplotlib.pyplot as plt
-
-plt.plot(
-    result["aperture_history_mpc"],
-    marker="o",
-)
-plt.xlabel("Iteration")
-plt.ylabel("Aperture [Mpc]")
-plt.tight_layout()
-plt.show()
-```
+1. Check `result["status"] == "ok"` and `result["converged"]`, or whether `cycle_apertures_mpc` is set.
+2. Compare `R_start`, `R_aperture` and `r200`.
+3. Check that the final sample has a reasonable number of galaxies.
+4. Repeat the measurement from other starting apertures.
+5. Inspect the phase space when contamination or substructure is suspected.
 
 ---
 
 ## Public functions
 
-The module exposes:
-
 ```python
 biweight_sigma_1d
 bootstrap_sigma_with_v_errors
-make_sigma_to_r200_carlberg
+make_sigma_to_r200_evrard      # the paper's aperture relation
+make_sigma_to_r200_carlberg    # the isothermal relation of earlier versions
 converge_aperture_data
 calculate_converged_sigma_data
 ```
 
-Most users should call only `make_sigma_to_r200_carlberg` and `calculate_converged_sigma_data`.
+---
+
+## Validation
+
+Run with the paper's settings, `calculate_converged_sigma_data` returns the paper's dispersions and their 68% intervals for all 43 clusters, identical to every digit, including the six that end in a limit cycle. For A7, $\sigma_v = 933.7^{+47.6}_{-48.8}$ km s$^{-1}$, from a limit cycle around 1.91 Mpc.
+
+The scaling-relation fits and the velocity-bias comparison of the paper are not part of this repository.
 
 ---
 
 ## Data acknowledgement
 
-The A7 example uses galaxy spectroscopy from the HeCS and HeCS-SZ cluster samples. Users should cite the appropriate original data publications when using those catalogs or derived data products.
+The A7 example uses HeCS and HeCS-SZ redshifts (Rines et al. 2013, 2016). Please cite the original data papers when using those catalogs.
 
 ---
 
 ## Citation
 
-If this pipeline contributes to a publication, please cite:
-
 ```text
 Rodriguez et al. 2026a, in preparation.
 ```
 
-The associated methodology and scientific analysis are still in preparation. Citation information will be updated when the paper becomes publicly available.
-
-This dispersion pipeline also relies on code from the [Escape Velocity Library — 2026 Edition](https://github.com/alexrodriguez-0/Escape_Velocity_Library-2026-Edition). Users should follow the citation guidance in that repository when using its components.
+This pipeline also uses code from the [Escape Velocity Library — 2026 Edition](https://github.com/alexrodriguez-0/Escape_Velocity_Library-2026-Edition); please follow the citation guidance there.
