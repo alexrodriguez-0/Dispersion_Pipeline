@@ -30,6 +30,7 @@ __all__ = [
     "biweight_sigma_1d",
     "bootstrap_sigma_with_v_errors",
     "make_sigma_to_r200_carlberg",
+    "make_sigma_to_r200_evrard",
     "converge_aperture_data",
     "calculate_converged_sigma_data",
 ]
@@ -201,6 +202,25 @@ def make_sigma_to_r200_carlberg(cosmo) -> Callable[[ArrayLike, float], NDArray |
     return sigma_to_r200
 
 
+def make_sigma_to_r200_evrard(cosmo, sigma15: float = 1082.9, alpha: float = 0.3361) -> Callable[[ArrayLike, float], NDArray | float]:
+    """Build the Evrard et al. (2008) dark-matter conversion from dispersion to physical r200.
+
+    h(z) M200 = 1e15 Msun (sigma / sigma15)^(1/alpha) and r200 = [3 M200 / (4 pi 200 rho_crit(z))]^(1/3), i.e.
+    r200 = (1.626 Mpc / h(z)) (sigma / sigma15)^(1/(3 alpha)) with h(z) = H(z) / (100 km/s/Mpc). This is the aperture
+    relation of the velocity-bias paper and the default of calculate_converged_sigma_data. The isothermal (Carlberg)
+    relation, the default of earlier versions, gives apertures about 13% larger and dispersions about 1.5% lower.
+    """
+    def sigma_to_r200(sigma: ArrayLike, z: float) -> NDArray | float:
+        sigma = np.asarray(sigma, dtype=float)
+        hz = cosmo.H(z).value / 100.0
+        m200 = 1e15 / hz * (sigma / sigma15) ** (1.0 / alpha)
+        rho_c = cosmo.critical_density(z).to(u.Msun / u.Mpc ** 3).value
+        r200 = (3.0 * m200 / (4.0 * np.pi * 200.0 * rho_c)) ** (1.0 / 3.0)
+        return float(r200) if r200.ndim == 0 else r200
+
+    return sigma_to_r200
+
+
 def converge_aperture_data(
     cluster_positional_data: ArrayLike,
     galaxy_positional_data: ArrayLike,
@@ -342,6 +362,7 @@ def converge_aperture_data(
     converged = False
     aperture_history = []
     sigma_history = []
+    cycle = None
 
     for iteration in range(1, int(max_iter) + 1):
         radii, velocities, sigma = measure(aperture)
@@ -361,6 +382,19 @@ def converge_aperture_data(
             break
 
         fractional_change = abs(next_aperture - aperture) / aperture
+
+        # Limit cycle. The dispersion is a step function of the aperture (members enter or leave and the
+        # shifting gapper re-bins), so R -> r200(sigma(<R)) can step over its fixed point and alternate
+        # between a few apertures. The iteration is deterministic, so a cycle repeats an earlier aperture
+        # exactly; stop there and return the apertures of the cycle (resolved in calculate_converged_sigma_data).
+        if fractional_change >= tol and aperture_history:
+            prev = np.asarray(aperture_history, dtype=float)
+            hit = np.where(np.abs(prev - next_aperture) <= 1e-9 * next_aperture)[0]
+            if hit.size:
+                cycle = [float(a) for a in aperture_history[int(hit[-1]):]]
+                aperture = next_aperture
+                break
+
         aperture = next_aperture
 
         if fractional_change < tol:
@@ -395,6 +429,7 @@ def converge_aperture_data(
             "converged": False,
             "aperture_history_mpc": np.asarray(aperture_history),
             "sigma_history_kms": np.asarray(sigma_history),
+            "cycle": cycle,
         }
 
     r200 = float(sigma_to_r200(sigma, cluster_redshift))
@@ -422,6 +457,7 @@ def converge_aperture_data(
         "converged": bool(converged),
         "aperture_history_mpc": np.asarray(aperture_history),
         "sigma_history_kms": np.asarray(sigma_history),
+        "cycle": cycle,
     }
 
 
@@ -558,10 +594,10 @@ def calculate_converged_sigma_data(
         Name of the cosmological model expected by the project utilities.
     sigma_to_r200 : callable or None, default=None
         Function with signature ``sigma_to_r200(sigma, z)`` returning physical
-        r200 in Mpc. When omitted, ``cosmo`` must be supplied and the Carlberg
+        r200 in Mpc. When omitted, ``cosmo`` must be supplied and the Evrard+08
         relation is constructed automatically.
     cosmo : astropy.cosmology.Cosmology or None, default=None
-        Astropy cosmology used only to construct the default Carlberg
+        Astropy cosmology used only to construct the default Evrard+08
         sigma-to-r200 relation when ``sigma_to_r200`` is not provided.
     initial_aperture_mpc : float or None, default=None
         Explicit starting aperture in physical Mpc. It affects only the
@@ -663,7 +699,7 @@ def calculate_converged_sigma_data(
     if sigma_to_r200 is None:
         if cosmo is None:
             raise ValueError("Pass sigma_to_r200 or cosmo.")
-        sigma_to_r200 = make_sigma_to_r200_carlberg(cosmo)
+        sigma_to_r200 = make_sigma_to_r200_evrard(cosmo)
 
     initial_aperture, initialization_source = _resolve_initial_aperture(
         cluster_redshift=float(cluster_positional_data[2]),
@@ -697,14 +733,41 @@ def calculate_converged_sigma_data(
         result["initialization_source"] = initialization_source
         return result
 
-    velocities = np.asarray(convergence["v"], dtype=float)
-    velocity_info = bootstrap_sigma_with_v_errors(
-        velocities=velocities,
-        velocity_errors=velocity_errors,
-        c=biweight_c,
-        n_resamples=n_resamples,
-        seed=seed,
-    )
+    cycle = convergence.get("cycle")
+    cycle_sigmas, cycle_counts = None, None
+    if cycle:
+        # The aperture iteration ended in a limit cycle. Bootstrap each aperture of the cycle and pool the
+        # draws with equal weights: the dispersion is the mean of their biweight values, and the spread
+        # between them enters the interval.
+        if np.ndim(velocity_errors) > 0:
+            raise ValueError("Per-galaxy velocity errors are not supported for a limit cycle.")
+        infos, cycle_counts = [], []
+        for k, R_k in enumerate(cycle):
+            r_k, v_k = get_velocity_dispersion_data(cluster_positional_data, galaxy_positional_data, R_k,
+                                                    coremin_cut, velocity_cut, cosmo_params, cosmo_name)
+            r_k = np.asarray(r_k, dtype=float)
+            cycle_counts.append(int(np.sum((r_k > 0.2 * R_k) & (r_k < R_k))))
+            infos.append(bootstrap_sigma_with_v_errors(
+                velocities=np.asarray(v_k, dtype=float), velocity_errors=velocity_errors, c=biweight_c,
+                n_resamples=max(2, int(n_resamples) // len(cycle)), seed=None if seed is None else seed + k))
+        pooled = np.concatenate([i["bootstrap_distribution"] for i in infos])
+        cycle_sigmas = [float(i["sigma_hat"]) for i in infos]
+        sig_c = float(np.mean(cycle_sigmas))
+        c16, c84 = np.percentile(pooled, [16.0, 84.0])
+        velocity_info = {"sigma_hat": sig_c, "err_std": float(np.std(pooled, ddof=1)),
+                         "err_low": float(max(0.0, sig_c - c16)), "err_high": float(max(0.0, c84 - sig_c)),
+                         "ci16": float(c16), "ci84": float(c84), "bootstrap_distribution": pooled}
+    else:
+        velocities = np.asarray(convergence["v"], dtype=float)
+        velocity_info = bootstrap_sigma_with_v_errors(
+            velocities=velocities,
+            velocity_errors=velocity_errors,
+            c=biweight_c,
+            n_resamples=n_resamples,
+            seed=seed,
+        )
+    R_ap = float(np.exp(np.mean(np.log(cycle)))) if cycle else float(convergence["R_aperture"])
+    N_ap = int(round(np.mean(cycle_counts))) if cycle else int(convergence["N"])
 
     sigma_hat = float(velocity_info["sigma_hat"])
     bootstrap_err_low = float(velocity_info["err_low"])
@@ -715,7 +778,7 @@ def calculate_converged_sigma_data(
         fractional_error = (
             0.5 * (bootstrap_err_low + bootstrap_err_high) / sigma_hat
         )
-        final_aperture = float(convergence["R_aperture"])
+        final_aperture = R_ap
         trial_radii = (
             max(0.1, final_aperture * (1.0 - fractional_error)),
             final_aperture * (1.0 + fractional_error),
@@ -754,7 +817,7 @@ def calculate_converged_sigma_data(
     ci84 = float(sigma_hat + err_high)
     redshift = float(cluster_positional_data[2])
 
-    r200 = float(convergence["r200"])
+    r200 = float(sigma_to_r200(sigma_hat, redshift)) if cycle else float(convergence["r200"])
     r200_ci16 = float(sigma_to_r200(ci16, redshift))
     r200_ci84 = float(sigma_to_r200(ci84, redshift))
     distribution = velocity_info["bootstrap_distribution"]
@@ -778,11 +841,13 @@ def calculate_converged_sigma_data(
         "r200_ci16": r200_ci16,
         "r200_ci84": r200_ci84,
         "R_start": float(convergence["R_start"]),
-        "R_aperture": float(convergence["R_aperture"]),
-        "N": int(convergence["N"]),
+        "R_aperture": R_ap,
+        "N": N_ap,
         "N_members": int(convergence["N_members"]),
         "n_iterations": int(convergence["n_iterations"]),
         "converged": bool(convergence["converged"]),
+        "cycle_apertures_mpc": cycle,
+        "cycle_sigmas_kms": cycle_sigmas,
         "initialization_source": initialization_source,
         "aperture_history_mpc": convergence["aperture_history_mpc"],
         "sigma_history_kms": convergence["sigma_history_kms"],
